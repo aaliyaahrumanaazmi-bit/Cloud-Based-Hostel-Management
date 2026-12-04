@@ -1,0 +1,334 @@
+// =============================================================================
+// Cloud-Based Hostel Management System - Prisma Schema (PostgreSQL)
+// Owner: Member 4 (Database + Payments + Mess)
+// =============================================================================
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// -----------------------------------------------------------------------------
+// Enums
+// -----------------------------------------------------------------------------
+
+enum Role {
+  ADMIN
+  WARDEN
+  STUDENT
+  MESS_STAFF
+}
+
+enum Gender {
+  MALE
+  FEMALE
+  OTHER
+}
+
+enum SleepSchedule {
+  EARLY_BIRD
+  NIGHT_OWL
+  FLEXIBLE
+}
+
+enum StudyHabit {
+  QUIET
+  GROUP_STUDY
+  MUSIC_OK
+}
+
+enum FeeStatus {
+  PENDING
+  PAID
+  OVERDUE
+}
+
+enum ComplaintCategory {
+  ELECTRICAL
+  PLUMBING
+  CLEANING
+  INTERNET
+  FURNITURE
+  OTHER
+}
+
+enum ComplaintStatus {
+  RAISED
+  ASSIGNED
+  IN_PROGRESS
+  RESOLVED
+  ESCALATED
+}
+
+enum AttendanceDirection {
+  ENTRY
+  EXIT
+}
+
+enum MealType {
+  BREAKFAST
+  LUNCH
+  SNACKS
+  DINNER
+}
+
+// -----------------------------------------------------------------------------
+// Core Identity & Student Profile
+// -----------------------------------------------------------------------------
+
+model User {
+  id           String   @id @default(uuid())
+  name         String
+  email        String   @unique
+  passwordHash String
+  role         Role     @default(STUDENT)
+  phone        String?
+  isActive     Boolean  @default(true)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  // Relations
+  studentProfile     StudentProfile?
+  assignedComplaints Complaint[]     @relation("AssignedStaffComplaints")
+  scannedAttendance  AttendanceLog[] @relation("ScannedByStaff")
+  recordedWastage    MessWastage[]   @relation("RecordedWastageStaff")
+  activityLogs       ActivityLog[]
+
+  @@index([role])
+}
+
+model StudentProfile {
+  id               String        @id @default(uuid())
+  userId           String        @unique
+  rollNumber       String        @unique
+  branch           String
+  year             Int
+  gender           Gender        @default(MALE)
+  guardianName     String
+  guardianEmail    String
+  guardianPhone    String
+  sleepSchedule    SleepSchedule @default(FLEXIBLE)
+  studyHabit       StudyHabit    @default(QUIET)
+  cleanlinessLevel Int           @default(4) // 1 (relaxed) to 5 (very neat)
+  qrToken          String        @unique
+  createdAt        DateTime      @default(now())
+  updatedAt        DateTime      @updatedAt
+
+  // Relations
+  user           User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  allocations    RoomAllocation[]
+  fees           FeeRecord[]
+  complaints     Complaint[]
+  attendanceLogs AttendanceLog[]
+  messOptIns     MessOptIn[]
+  messFeedbacks  MessFeedback[]
+
+  @@index([branch, year])
+}
+
+// -----------------------------------------------------------------------------
+// Hostel Blocks, Rooms & Smart Room Allocation
+// -----------------------------------------------------------------------------
+
+model Block {
+  id          String   @id @default(uuid())
+  name        String   @unique
+  genderType  Gender   @default(MALE)
+  totalFloors Int      @default(3)
+  wardenName  String?
+  createdAt   DateTime @default(now())
+
+  rooms Room[]
+}
+
+model Room {
+  id               String   @id @default(uuid())
+  blockId          String
+  roomNumber       String
+  floor            Int      @default(1)
+  capacity         Int      @default(2)
+  currentOccupancy Int      @default(0)
+  roomType         String   @default("DOUBLE") // SINGLE, DOUBLE, TRIPLE
+  monthlyRent      Float    @default(6500)
+  isAvailable      Boolean  @default(true)
+  createdAt        DateTime @default(now())
+
+  block       Block            @relation(fields: [blockId], references: [id], onDelete: Cascade)
+  allocations RoomAllocation[]
+
+  @@unique([blockId, roomNumber])
+  @@index([isAvailable])
+}
+
+model RoomAllocation {
+  id          String    @id @default(uuid())
+  studentId   String
+  roomId      String
+  allocatedAt DateTime  @default(now())
+  vacatedAt   DateTime?
+  isActive    Boolean   @default(true)
+  matchScore  Float?    // Compatibility score (0-100) from smart allocation engine
+
+  student StudentProfile @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  room    Room           @relation(fields: [roomId], references: [id], onDelete: Cascade)
+
+  @@index([studentId, isActive])
+  @@index([roomId, isActive])
+}
+
+// -----------------------------------------------------------------------------
+// Fee Management & Razorpay Payments
+// -----------------------------------------------------------------------------
+
+model FeeRecord {
+  id                String    @id @default(uuid())
+  studentId         String
+  semester          String
+  amount            Float
+  dueDate           DateTime
+  status            FeeStatus @default(PENDING)
+  razorpayOrderId   String?
+  razorpayPaymentId String?
+  razorpaySignature String?
+  receiptNumber     String?   @unique
+  paidAt            DateTime?
+  reminderSentAt    DateTime?
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  student StudentProfile @relation(fields: [studentId], references: [id], onDelete: Cascade)
+
+  @@index([studentId, status])
+}
+
+// -----------------------------------------------------------------------------
+// Complaints & Maintenance Tracker with 48-Hour SLA
+// -----------------------------------------------------------------------------
+
+model Complaint {
+  id             String            @id @default(uuid())
+  studentId      String
+  title          String
+  description    String
+  category       ComplaintCategory @default(OTHER)
+  status         ComplaintStatus   @default(RAISED)
+  photoUrl       String?
+  photoKey       String?           // S3 object key or local filename
+  assignedToId   String?
+  slaDeadline    DateTime
+  escalatedAt    DateTime?
+  resolvedAt     DateTime?
+  resolutionNote String?
+  createdAt      DateTime          @default(now())
+  updatedAt      DateTime          @updatedAt
+
+  student    StudentProfile @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  assignedTo User?          @relation("AssignedStaffComplaints", fields: [assignedToId], references: [id], onDelete: SetNull)
+
+  @@index([status, slaDeadline])
+  @@index([studentId])
+}
+
+// -----------------------------------------------------------------------------
+// QR Digital Attendance & Gate Pass
+// -----------------------------------------------------------------------------
+
+model AttendanceLog {
+  id             String              @id @default(uuid())
+  studentId      String
+  direction      AttendanceDirection
+  timestamp      DateTime            @default(now())
+  isLate         Boolean             @default(false)
+  parentNotified Boolean             @default(false)
+  scannedById    String?
+  note           String?
+
+  student   StudentProfile @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  scannedBy User?          @relation("ScannedByStaff", fields: [scannedById], references: [id], onDelete: SetNull)
+
+  @@index([studentId, timestamp])
+  @@index([timestamp])
+}
+
+// -----------------------------------------------------------------------------
+// Mess Management: Menu, Meal Opt-In/Out, Feedback & Food Wastage
+// -----------------------------------------------------------------------------
+
+model MessMenu {
+  id        String   @id @default(uuid())
+  date      DateTime @db.Date
+  dayOfWeek String
+  mealType  MealType
+  items     String   // Comma-separated menu items
+  calories  Int?
+  createdAt DateTime @default(now())
+
+  optIns    MessOptIn[]
+  feedbacks MessFeedback[]
+
+  @@unique([date, mealType])
+}
+
+model MessOptIn {
+  id        String   @id @default(uuid())
+  studentId String
+  menuId    String
+  optedIn   Boolean  @default(true)
+  updatedAt DateTime @updatedAt
+
+  student StudentProfile @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  menu    MessMenu       @relation(fields: [menuId], references: [id], onDelete: Cascade)
+
+  @@unique([studentId, menuId])
+}
+
+model MessFeedback {
+  id        String   @id @default(uuid())
+  studentId String
+  menuId    String
+  rating    Int      // 1 to 5 stars
+  comment   String?
+  createdAt DateTime @default(now())
+
+  student StudentProfile @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  menu    MessMenu       @relation(fields: [menuId], references: [id], onDelete: Cascade)
+
+  @@unique([studentId, menuId])
+}
+
+model MessWastage {
+  id           String   @id @default(uuid())
+  date         DateTime @db.Date
+  mealType     MealType
+  preparedKg   Float
+  wastedKg     Float
+  remarks      String?
+  recordedById String?
+  createdAt    DateTime @default(now())
+
+  recordedBy User? @relation("RecordedWastageStaff", fields: [recordedById], references: [id], onDelete: SetNull)
+
+  @@unique([date, mealType])
+}
+
+// -----------------------------------------------------------------------------
+// System Activity Log (Warden Dashboard Recent Activity Feed)
+// -----------------------------------------------------------------------------
+
+model ActivityLog {
+  id         String   @id @default(uuid())
+  actorId    String?
+  action     String
+  entityType String
+  entityId   String?
+  summary    String
+  createdAt  DateTime @default(now())
+
+  actor User? @relation(fields: [actorId], references: [id], onDelete: SetNull)
+
+  @@index([createdAt])
+}
